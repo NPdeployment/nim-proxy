@@ -427,15 +427,27 @@ function redactBodyForLog(body) {
 function logRequestBody(label, body, extra) {
   if (!CONFIG.logRequests) return;
   let serialized;
+  let params;
   try {
-    serialized = JSON.stringify(redactBodyForLog(body));
+    const red = redactBodyForLog(body);
+    serialized = JSON.stringify(red);
+    // Compact view: everything except messages/tools, so small-but-critical
+    // fields (reasoning, enable_thinking, reasoning_effort, ...) stay visible
+    // even when giant tool schemas blow past the body truncation cap.
+    if (red && typeof red === 'object' && !Array.isArray(red)) {
+      const rest = { ...red };
+      delete rest.messages;
+      delete rest.tools;
+      params = JSON.stringify(rest);
+      if (params.length > 4000) params = params.slice(0, 4000) + '...[truncated]';
+    }
   } catch (err) {
     serialized = `[unserializable body: ${err && err.message}]`;
   }
   if (serialized.length > LOG_BODY_MAX_CHARS) {
     serialized = serialized.slice(0, LOG_BODY_MAX_CHARS) + '...[truncated]';
   }
-  log('info', `${label} request body`, { ...extra, body: serialized });
+  log('info', `${label} request body`, { ...extra, ...(params !== undefined ? { params } : {}), body: serialized });
 }
 
 function resolveModel(req, url, body) {

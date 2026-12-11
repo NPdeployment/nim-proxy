@@ -481,6 +481,31 @@ function translateThinkingEffort(body) {
   return body;
 }
 
+/* --- non-standard reasoning params strip shim ----------------------------
+ * Some clients (e.g. Zcode) send provider-specific duplicates alongside the
+ * standard `reasoning_effort` — notably `reasoning` and `enable_thinking` —
+ * which strict NIM endpoints (GLM/Step/MiniMax) reject with
+ * 400 "Unsupported parameter(s)" while others (Kimi) tolerate them.
+ * The thinking intent is already carried by reasoning_effort (sent by the
+ * same clients), so the raw duplicates are dropped before forwarding.
+ * reasoning_effort is never touched; bodies without these fields pass
+ * through unchanged. Additive only.
+ */
+const UNSUPPORTED_REASONING_PARAMS = ['reasoning', 'enable_thinking'];
+
+function stripUnsupportedReasoningParams(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  const present = UNSUPPORTED_REASONING_PARAMS.filter((k) => k in body);
+  if (!present.length) return body;
+  const out = { ...body };
+  for (const k of present) delete out[k];
+  log('debug', 'stripped non-standard reasoning params', {
+    fields: present.join(','),
+    reasoning_effort: body.reasoning_effort != null ? body.reasoning_effort : '(absent)',
+  });
+  return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* JSON repair for tool-call arguments                                 */
 /* ------------------------------------------------------------------ */
@@ -1909,6 +1934,7 @@ async function handler(req, res) {
       body.model = model;
       body = sanitizeBody(body);
       body = translateThinkingEffort(body);
+      body = stripUnsupportedReasoningParams(body);
 
       const ctx = { rid, apiKey, started };
       await handleChatCompletions(req, res, url, body, ctx);
@@ -2008,6 +2034,7 @@ module.exports = {
   ChatStreamAssembler,
   createSSEParser,
   translateThinkingEffort,
+  stripUnsupportedReasoningParams,
   redactBodyForLog,
   logRequestBody,
 };

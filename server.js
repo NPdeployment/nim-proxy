@@ -51,6 +51,10 @@
  *   - Image generation:
  *       * raw: POST /v1/genai/{publisher}/{model} -> NVIDIA genai image API
  *       * OpenAI-compatible: POST /v1/images/generations (translated both ways)
+ *       * image models also answer on the chat-style endpoints
+ *         (/v1/chat/completions, /v1/messages, /v1/responses) so clients
+ *         that only speak one API shape can still generate images
+ *       * image models are merged into GET /v1/models
  *
  * Env:
  *   PORT, HOST, NIM_BASE_URL, DEFAULT_MODEL, MAX_RETRIES,
@@ -112,6 +116,8 @@ const CONFIG = {
   imageBaseUrl: (process.env.NIM_IMAGE_BASE_URL || 'https://ai.api.nvidia.com')
     .trim().replace(/\/+$/, '').replace(/\/v1$/, ''),
   imageModels: (process.env.NIM_IMAGE_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
+  imageModelsKnown: (process.env.NIM_IMAGE_MODELS || 'black-forest-labs/flux-3-image-klein')
+    .split(',').map((s) => s.trim()).filter(Boolean),
   imageDefaultModel: (process.env.NIM_IMAGE_MODEL || '').trim(),
   imageTimeoutMs: envInt('IMAGE_TIMEOUT_MS', 300_000), // image models are slow (30-120s+)
   envApiKey: [process.env.NVIDIA_API_KEY, process.env.NIM_API_KEY,
@@ -427,6 +433,13 @@ function redactBodyForLog(body) {
   const out = { ...body };
   if (Array.isArray(out.messages)) {
     out.messages = [`[REDACTED ${out.messages.length} message(s)]`];
+  }
+  if (typeof out.prompt === 'string') {
+    // image/completion prompts are user content too — never log them
+    out.prompt = `[REDACTED prompt (${out.prompt.length} chars)]`;
+  }
+  if (typeof out.input === 'string') {
+    out.input = `[REDACTED input (${out.input.length} chars)]`;
   }
   for (const key of Object.keys(out)) {
     if (/^(api_?key|authorization|proxy_?token|x-api-key)$/i.test(key)) out[key] = '[REDACTED]';
@@ -1780,16 +1793,19 @@ async function handlePassthrough(req, res, url, path, ctx, bodyText) {
       return;
     }
     const text = await readAll(up.body, CONFIG.maxUpstreamBodyBytes);
+    const outText = (req.method === 'GET' && (path === '/v1/models' || path === '/v1/models/'))
+      ? mergeImageModelsIntoList(text)
+      : text;
     const outHeaders = { 'x-request-id': ctx.rid };
     const uh = up.headers.get('x-request-id');
     if (uh) outHeaders['x-upstream-request-id'] = uh;
     res.writeHead(up.status, {
       'content-type': ct || 'application/json; charset=utf-8',
-      'content-length': Buffer.byteLength(text),
+      'content-length': Buffer.byteLength(outText),
       'access-control-allow-origin': CONFIG.corsOrigin,
       ...outHeaders,
     });
-    res.end(text);
+    res.end(outText);
     return;
   }
 }
@@ -1931,35 +1947,15 @@ function startImageStoreSweeper() {
   if (t.unref) t.unref();
 }
 
-/** Route B: OpenAI-compatible image generation. */
-async function handleImageGenerations(req, res, url, body, ctx) {
-  const src = body || {};
-  const model = firstString(
-    typeof src.model === 'string' ? src.model.trim() : '',
-    (url.searchParams.get('model') || '').trim(),
-    CONFIG.imageDefaultModel,
-  );
-  if (!model) {
-    throw new HttpError(400,
-      'No model specified. Pass "model" (e.g. "black-forest-labs/flux-3-image-klein").',
-      'invalid_request_error', 'missing_model');
-  }
-  if (CONFIG.imageModels.length && !CONFIG.imageModels.includes(model)) {
-    throw new HttpError(400,
-      `Unknown image model "${model}". Allowed: ${CONFIG.imageModels.join(', ')}`,
-      'invalid_request_error', 'unknown_model');
-  }
-  const n = src.n != null ? parseInt(src.n, 10) : 1;
-  if (!Number.isFinite(n) || n < 1) {
-    throw new HttpError(400, 'n must be a positive integer', 'invalid_request_error', 'invalid_n');
-  }
-  if (n > 1) {
-    throw new HttpError(400,
-      'n>1 is not supported: the NVIDIA image API generates one sample per request',
-      'invalid_request_error', 'unsupported_n');
-  }
-
-  const built = buildGenaiImageBody(src);
+/**
+ * Shared image-generation core: build the NVIDIA request, call the image
+ * API, validate the artifact. Returns {base64, width, height, steps}.
+ * Returns null when the response was already handled (client left, or the
+ * upstream error body was relayed).
+ */
+async function runImageGeneration(req, res, ctx, params) {
+  const model = params.model;
+  const built = buildGenaiImageBody(Object.assign({ prompt: params.prompt }, params.extra || {}));
   if (built.error) throw new HttpError(400, built.error, 'invalid_request_error', 'invalid_image_params');
 
   const genaiPath = imageGenaiPath(model);
@@ -1990,7 +1986,7 @@ async function handleImageGenerations(req, res, url, body, ctx) {
         signal: anySignal([req.__abortSignal, ctrl.signal]).signal,
       });
     } catch (err) {
-      if (req.__abortSignal.aborted) return; // client left
+      if (req.__abortSignal.aborted) return null; // client left
       if (ctrl.signal.aborted) {
         throw new HttpError(504, `upstream image request timed out after ${CONFIG.imageTimeoutMs}ms`,
           'upstream_error', 'image_timeout');
@@ -2004,7 +2000,7 @@ async function handleImageGenerations(req, res, url, body, ctx) {
     if (!up.ok) {
       log('warn', 'image upstream error', { rid: ctx.rid, model, status: up.status });
       relayUpstreamError(res, up.status, text, ctx.rid, up);
-      return;
+      return null;
     }
     let parsed;
     try { parsed = JSON.parse(text); }
@@ -2018,26 +2014,390 @@ async function handleImageGenerations(req, res, url, body, ctx) {
         'upstream_error', 'image_' + String(art.finishReason).toLowerCase());
     }
     if (!art.base64) throw new HttpError(502, 'upstream artifact contained no image data', 'upstream_error');
-
-    const format = String(src.response_format || 'b64_json').toLowerCase();
-    const data = {};
-    if (format === 'url') {
-      const id = storeImage(Buffer.from(art.base64, 'base64'), 'image/jpeg');
-      data.url = absoluteUrl(req, `/v1/images/${id}.jpg`);
-    } else {
-      data.b64_json = art.base64;
-    }
-    log('info', 'image generation', {
-      rid: ctx.rid, model, width: built.body.width, height: built.body.height,
-      steps: built.body.steps, format, ms: Date.now() - ctx.started,
-    });
-    sendJSON(res, 200, { created: Math.floor(Date.now() / 1000), data: [data] }, { 'x-request-id': ctx.rid });
+    return {
+      base64: art.base64,
+      width: built.body.width,
+      height: built.body.height,
+      steps: built.body.steps,
+    };
   } catch (err) {
-    if (err instanceof GateClosed) return; // client left while queued
+    if (err instanceof GateClosed) return null; // client left while queued
     throw err;
   } finally {
     releaseGate();
   }
+}
+
+/** Route B: OpenAI-compatible image generation. */
+async function handleImageGenerations(req, res, url, body, ctx) {
+  const src = body || {};
+  const model = firstString(
+    typeof src.model === 'string' ? src.model.trim() : '',
+    (url.searchParams.get('model') || '').trim(),
+    CONFIG.imageDefaultModel,
+  );
+  if (!model) {
+    throw new HttpError(400,
+      'No model specified. Pass "model" (e.g. "black-forest-labs/flux-3-image-klein").',
+      'invalid_request_error', 'missing_model');
+  }
+  if (CONFIG.imageModels.length && !CONFIG.imageModels.includes(model)) {
+    throw new HttpError(400,
+      `Unknown image model "${model}". Allowed: ${CONFIG.imageModels.join(', ')}`,
+      'invalid_request_error', 'unknown_model');
+  }
+  const n = src.n != null ? parseInt(src.n, 10) : 1;
+  if (!Number.isFinite(n) || n < 1) {
+    throw new HttpError(400, 'n must be a positive integer', 'invalid_request_error', 'invalid_n');
+  }
+  if (n > 1) {
+    throw new HttpError(400,
+      'n>1 is not supported: the NVIDIA image API generates one sample per request',
+      'invalid_request_error', 'unsupported_n');
+  }
+
+  const gen = await runImageGeneration(req, res, ctx, {
+    model,
+    prompt: src.prompt,
+    extra: {
+      size: src.size, steps: src.steps, cfg_scale: src.cfg_scale,
+      image: src.image, samples: src.samples,
+    },
+  });
+  if (!gen) return;
+
+  const format = String(src.response_format || 'b64_json').toLowerCase();
+  const data = {};
+  if (format === 'url') {
+    const id = storeImage(Buffer.from(gen.base64, 'base64'), 'image/jpeg');
+    data.url = absoluteUrl(req, `/v1/images/${id}.jpg`);
+  } else {
+    data.b64_json = gen.base64;
+  }
+  log('info', 'image generation', {
+    rid: ctx.rid, model, width: gen.width, height: gen.height,
+    steps: gen.steps, format, ms: Date.now() - ctx.started,
+  });
+  sendJSON(res, 200, { created: Math.floor(Date.now() / 1000), data: [data] }, { 'x-request-id': ctx.rid });
+}
+
+/* ------------------------------------------------------------------ */
+/* Image models over chat-style endpoints (/chat/completions,           */
+/* /v1/messages, /responses)                                           */
+/* ------------------------------------------------------------------ */
+/*
+ * Some clients (Zcode) only speak chat-shaped APIs, so an image model
+ * requested through one of those endpoints is generated here and the
+ * result is returned in that endpoint's own response shape:
+ *
+ *   /v1/chat/completions -> chat.completion (content: markdown image,
+ *                           plus an `images` array for clients that use it)
+ *   /v1/messages          -> Anthropic message (text + image block)
+ *   /v1/responses         -> OpenAI response (output_text + image item)
+ *
+ * The prompt is taken from the request's message/input text. Streams are
+ * supported for all three.
+ */
+
+const IMAGE_PROMPT_MAX = 2000;
+const IMAGE_MODEL_HINT = /(flux|klein|sd3|stable-diffusion|qwen-image|ernie-image|(^|[-_/])image([-_/]|$))/i;
+
+/** Is this model an image model? Known list first, then a conservative id hint. */
+/**
+ * Merge the known image models into an OpenAI-style /v1/models list so
+ * clients that populate their picker from the endpoint can see them.
+ * Defensive: any unexpected payload is returned untouched.
+ */
+function mergeImageModelsIntoList(text) {
+  if (!CONFIG.imageModelsKnown.length || !text) return text;
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || !Array.isArray(parsed.data)) return text;
+    const have = new Set(parsed.data.map((m) => String((m && m.id) || '').toLowerCase()));
+    let added = false;
+    for (const id of CONFIG.imageModelsKnown) {
+      if (!id || have.has(id.toLowerCase())) continue;
+      parsed.data.push({
+        id,
+        object: 'model',
+        created: Math.floor(Date.now() / 1000),
+        owned_by: 'nvidia',
+      });
+      added = true;
+    }
+    return added ? JSON.stringify(parsed) : text;
+  } catch {
+    return text;
+  }
+}
+
+function isImageModel(model) {
+  const m = String(model || '').trim().toLowerCase();
+  if (!m) return false;
+  for (const known of CONFIG.imageModelsKnown) {
+    if (known.toLowerCase() === m) return true;
+  }
+  return IMAGE_MODEL_HINT.test(m);
+}
+
+/** Pull plain text out of chat/messages/responses style request bodies. */
+function extractPromptText(body) {
+  const b = body || {};
+  const parts = [];
+  const push = (v) => {
+    if (typeof v === 'string') { if (v.trim()) parts.push(v.trim()); return; }
+    if (Array.isArray(v)) { for (const p of v) push(p); return; }
+    if (v && typeof v === 'object') {
+      if (typeof v.text === 'string') push(v.text);
+      else if (typeof v.value === 'string' && /input_text|output_text/.test(String(v.type || ''))) push(v.value);
+    }
+  };
+  if (typeof b.prompt === 'string') push(b.prompt);
+  if (Array.isArray(b.messages)) {
+    for (const m of b.messages) if (m && typeof m === 'object') push(m.content);
+  }
+  if (typeof b.input === 'string') push(b.input);
+  if (Array.isArray(b.input)) {
+    for (const it of b.input) {
+      if (typeof it === 'string') push(it);
+      else if (it && typeof it === 'object') {
+        if (it.content != null) push(it.content);
+        else if (it.text != null) push(it.text);
+      }
+    }
+  }
+  return parts.join('\n').trim();
+}
+
+/** Prompt text for an image request, trimmed to NVIDIA's 2000-char limit. */
+function imagePromptFrom(body) {
+  const text = extractPromptText(body);
+  if (!text) return null;
+  if (text.length > IMAGE_PROMPT_MAX) {
+    log('debug', 'image prompt trimmed to limit', { from: text.length, to: IMAGE_PROMPT_MAX });
+    return text.slice(-IMAGE_PROMPT_MAX);
+  }
+  return text;
+}
+
+function imageUrlFrom(req, b64) {
+  const id = storeImage(Buffer.from(b64, 'base64'), 'image/jpeg');
+  return absoluteUrl(req, `/v1/images/${id}.jpg`);
+}
+
+async function sendImageChatStream(res, ctx, model, imgUrl) {
+  res.writeHead(200, sseHeaders(ctx.rid));
+  const base = {
+    id: genId('chatcmpl-'), object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000), model,
+  };
+  await writeChunk(res, `data: ${JSON.stringify({
+    ...base,
+    choices: [{
+      index: 0,
+      delta: {
+        role: 'assistant',
+        content: `![image](${imgUrl})`,
+        images: [{ type: 'image_url', image_url: { url: imgUrl } }],
+      },
+      finish_reason: null,
+    }],
+  })}\n\n`);
+  await writeChunk(res, `data: ${JSON.stringify({
+    ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+  })}\n\n`);
+  await writeChunk(res, 'data: [DONE]\n\n');
+  res.end();
+}
+
+async function sendImageMessagesStream(res, ctx, model, imgUrl, b64) {
+  res.writeHead(200, sseHeaders(ctx.rid));
+  const msgId = genId('msg_');
+  const ev = (type, data) => writeChunk(res, `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  await ev('message_start', {
+    type: 'message_start',
+    message: {
+      id: msgId, type: 'message', role: 'assistant', model, content: [],
+      stop_reason: null, stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    },
+  });
+  await ev('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  await ev('content_block_delta', {
+    type: 'content_block_delta', index: 0,
+    delta: { type: 'text_delta', text: `Generated image: ${imgUrl}` },
+  });
+  await ev('content_block_stop', { type: 'content_block_stop', index: 0 });
+  await ev('content_block_start', {
+    type: 'content_block_start', index: 1,
+    content_block: { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
+  });
+  await ev('content_block_stop', { type: 'content_block_stop', index: 1 });
+  await ev('message_delta', {
+    type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null },
+    usage: { output_tokens: 0 },
+  });
+  await ev('message_stop', { type: 'message_stop' });
+  res.end();
+}
+
+async function sendImageResponsesStream(res, ctx, model, imgUrl, b64) {
+  res.writeHead(200, sseHeaders(ctx.rid));
+  const respId = genId('resp_');
+  const created = Math.floor(Date.now() / 1000);
+  const ev = (type, data) => writeChunk(res, `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  const item = {
+    type: 'message', id: genId('msg_'), status: 'completed', role: 'assistant',
+    content: [{ type: 'output_text', text: `![image](${imgUrl})` }],
+  };
+  const ig = { type: 'image_generation_call', id: genId('ig_'), status: 'completed', result: b64 };
+  await ev('response.created', {
+    type: 'response.created',
+    response: { id: respId, object: 'response', created_at: created, status: 'in_progress', model, output: [] },
+  });
+  await ev('response.output_item.added', {
+    type: 'response.output_item.added', output_index: 0,
+    item: { ...item, content: [] },
+  });
+  await ev('response.output_text.delta', {
+    type: 'response.output_text.delta', item_id: item.id, output_index: 0,
+    content_index: 0, delta: `![image](${imgUrl})`,
+  });
+  await ev('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item });
+  await ev('response.output_item.added', {
+    type: 'response.output_item.added', output_index: 1,
+    item: { type: ig.type, id: ig.id, status: 'completed' },
+  });
+  await ev('response.output_item.done', { type: 'response.output_item.done', output_index: 1, item: ig });
+  await ev('response.completed', {
+    type: 'response.completed',
+    response: {
+      id: respId, object: 'response', created_at: created, status: 'completed', model,
+      output: [item, ig], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    },
+  });
+  res.end();
+}
+
+/** Image model through /v1/chat/completions. */
+async function handleImageViaChatCompletions(req, res, body, ctx) {
+  const model = body.model;
+  const prompt = imagePromptFrom(body);
+  if (!prompt) {
+    throw new HttpError(400,
+      'No prompt found in the request: send the image description as message content (or "prompt").',
+      'invalid_request_error', 'missing_prompt');
+  }
+  const gen = await runImageGeneration(req, res, ctx, {
+    model,
+    prompt,
+    extra: {
+      size: body.size, steps: body.steps, cfg_scale: body.cfg_scale,
+      image: body.image, samples: body.samples,
+    },
+  });
+  if (!gen) return;
+  const imgUrl = imageUrlFrom(req, gen.base64);
+  log('info', 'image generation (chat)', {
+    rid: ctx.rid, model, width: gen.width, height: gen.height,
+    steps: gen.steps, stream: body.stream === true, ms: Date.now() - ctx.started,
+  });
+  if (body.stream === true) return sendImageChatStream(res, ctx, model, imgUrl);
+  sendJSON(res, 200, {
+    id: genId('chatcmpl-'),
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: `![image](${imgUrl})`,
+        images: [{ type: 'image_url', image_url: { url: imgUrl } }],
+      },
+      finish_reason: 'stop',
+    }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  }, { 'x-request-id': ctx.rid });
+}
+
+/** Image model through /v1/messages (Anthropic shape). */
+async function handleImageViaMessages(req, res, body, ctx) {
+  const model = body.model;
+  const prompt = imagePromptFrom(body);
+  if (!prompt) {
+    throw new HttpError(400,
+      'No prompt found in the request: send the image description as message content (or "prompt").',
+      'invalid_request_error', 'missing_prompt');
+  }
+  const gen = await runImageGeneration(req, res, ctx, {
+    model,
+    prompt,
+    extra: {
+      size: body.size, steps: body.steps, cfg_scale: body.cfg_scale,
+      image: body.image, samples: body.samples,
+    },
+  });
+  if (!gen) return;
+  const imgUrl = imageUrlFrom(req, gen.base64);
+  log('info', 'image generation (messages)', {
+    rid: ctx.rid, model, width: gen.width, height: gen.height,
+    steps: gen.steps, stream: body.stream === true, ms: Date.now() - ctx.started,
+  });
+  if (body.stream === true) return sendImageMessagesStream(res, ctx, model, imgUrl, gen.base64);
+  sendJSON(res, 200, {
+    id: genId('msg_'),
+    type: 'message',
+    role: 'assistant',
+    model,
+    content: [
+      { type: 'text', text: `Generated image: ${imgUrl}` },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: gen.base64 } },
+    ],
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: { input_tokens: 0, output_tokens: 0 },
+  }, { 'x-request-id': ctx.rid });
+}
+
+/** Image model through /v1/responses (OpenAI Responses shape). */
+async function handleImageViaResponses(req, res, body, ctx) {
+  const model = body.model;
+  const prompt = imagePromptFrom(body);
+  if (!prompt) {
+    throw new HttpError(400,
+      'No prompt found in the request: send the image description as input text (or "prompt").',
+      'invalid_request_error', 'missing_prompt');
+  }
+  const gen = await runImageGeneration(req, res, ctx, {
+    model,
+    prompt,
+    extra: {
+      size: body.size, steps: body.steps, cfg_scale: body.cfg_scale,
+      image: body.image, samples: body.samples,
+    },
+  });
+  if (!gen) return;
+  const imgUrl = imageUrlFrom(req, gen.base64);
+  log('info', 'image generation (responses)', {
+    rid: ctx.rid, model, width: gen.width, height: gen.height,
+    steps: gen.steps, stream: body.stream === true, ms: Date.now() - ctx.started,
+  });
+  const item = {
+    type: 'message', id: genId('msg_'), status: 'completed', role: 'assistant',
+    content: [{ type: 'output_text', text: `![image](${imgUrl})` }],
+  };
+  const ig = { type: 'image_generation_call', id: genId('ig_'), status: 'completed', result: gen.base64 };
+  if (body.stream === true) return sendImageResponsesStream(res, ctx, model, imgUrl, gen.base64);
+  sendJSON(res, 200, {
+    id: genId('resp_'),
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    status: 'completed',
+    model,
+    output: [item, ig],
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+  }, { 'x-request-id': ctx.rid });
 }
 
 /** Route A: raw passthrough to the NVIDIA genai image API. */
@@ -2183,7 +2543,8 @@ async function handler(req, res) {
       return sendJSON(res, 200, {
         name: 'nim-proxy',
         endpoints: ['/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank',
-          '/v1/models', '/v1/images/generations', '/v1/genai/{publisher}/{model}', '/health'],
+          '/v1/models', '/v1/images/generations', '/v1/genai/{publisher}/{model}',
+          '/v1/messages', '/v1/responses', '/health'],
         upstream: CONFIG.baseUrl,
         defaultModel: CONFIG.defaultModel || null,
         keySource: CONFIG.envApiKey ? 'env-or-request' : 'request-only',
@@ -2201,10 +2562,13 @@ async function handler(req, res) {
     const wantsChat = isPost && path === '/v1/chat/completions';
     const wantsImageGen = isPost && path === '/v1/images/generations';
     const wantsGenai = isPost && path.startsWith(IMAGE_GENAI_PREFIX);
+    const wantsMessages = isPost && path === '/v1/messages';
+    const wantsResponses = isPost && path === '/v1/responses';
     const wantsPassthrough = (isPost && KNOWN_POST_PATHS.has(path)) ||
       (isGet && (path === '/v1/models' || path === '/v1/models/'));
 
-    if (!wantsChat && !wantsPassthrough && !wantsImageGen && !wantsGenai) {
+    if (!wantsChat && !wantsPassthrough && !wantsImageGen && !wantsGenai &&
+        !wantsMessages && !wantsResponses) {
       return sendError(res, 404, `unknown endpoint: ${req.method} ${path}`, 'invalid_request_error', null, rid);
     }
 
@@ -2242,6 +2606,13 @@ async function handler(req, res) {
           'invalid_request_error', 'missing_model', rid);
       }
       body.model = model;
+      if (isImageModel(model)) {
+        // Image models requested through the chat API: generate the image and
+        // answer in chat-completion shape (no NVIDIA chat endpoint involved).
+        const ctx = { rid, apiKey, started };
+        await handleImageViaChatCompletions(req, res, body, ctx);
+        return;
+      }
       body = sanitizeBody(body);
       body = translateThinkingEffort(body);
       body = stripUnsupportedReasoningParams(body);
@@ -2263,6 +2634,39 @@ async function handler(req, res) {
       await handleImageGenaiPassthrough(req, res, url, path, ctx,
         body ? JSON.stringify(body) : (raw || undefined));
       return;
+    }
+
+    // Anthropic-style endpoint: used by clients that only speak /v1/messages.
+    // Image models are answered here; other models are not translated.
+    if (wantsMessages) {
+      const model = resolveModel(req, url, body);
+      if (!model) {
+        return sendError(res, 400,
+          'No model specified. Pass "model" in the body or set DEFAULT_MODEL.',
+          'invalid_request_error', 'missing_model', rid);
+      }
+      if (!isImageModel(model)) {
+        return sendError(res, 404,
+          `/v1/messages currently supports image models only (requested: ${model}). ` +
+          'Use /v1/chat/completions for chat models.',
+          'invalid_request_error', 'unsupported_endpoint', rid);
+      }
+      body.model = model;
+      const ctx = { rid, apiKey, started };
+      await handleImageViaMessages(req, res, body, ctx);
+      return;
+    }
+
+    // OpenAI Responses endpoint: image models are answered here, everything
+    // else keeps the normal passthrough behavior.
+    if (wantsResponses) {
+      const model = resolveModel(req, url, body);
+      if (model && isImageModel(model)) {
+        body.model = model;
+        const ctx = { rid, apiKey, started };
+        await handleImageViaResponses(req, res, body, ctx);
+        return;
+      }
     }
 
     // passthrough: strip proxy-only fields from body, forward query minus secrets
@@ -2368,5 +2772,10 @@ module.exports = {
   parseImageSize,
   buildGenaiImageBody,
   buildImageUpstreamPath,
+  isImageModel,
+  extractPromptText,
+  imagePromptFrom,
+  runImageGeneration,
+  mergeImageModelsIntoList,
 };
 

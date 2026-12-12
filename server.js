@@ -48,6 +48,9 @@
  *   - Proxy-only fields (api_key ...) are stripped before forwarding
  *   - CORS, /health, /v1/models, generic /v1/* passthrough (embeddings,
  *     completions, rerank, ...)
+ *   - Image generation:
+ *       * raw: POST /v1/genai/{publisher}/{model} -> NVIDIA genai image API
+ *       * OpenAI-compatible: POST /v1/images/generations (translated both ways)
  *
  * Env:
  *   PORT, HOST, NIM_BASE_URL, DEFAULT_MODEL, MAX_RETRIES,
@@ -57,7 +60,8 @@
  *   LOG_REQUESTS=1 (log full chat request bodies, messages redacted),
  *   PROXY_TOKEN (door auth for public deployments), RATE_LIMIT_RPM,
  *   MODEL_RPM + CONCURRENCY_LIMIT (provider pacing gate — queued, not
- *   rejected; GATE_WINDOW_MS tunes the slot lifetime), TRUST_PROXY
+ *   rejected; GATE_WINDOW_MS tunes the slot lifetime), TRUST_PROXY,
+ *   NIM_IMAGE_BASE_URL, NIM_IMAGE_MODELS, NIM_IMAGE_MODEL, IMAGE_TIMEOUT_MS
  *
  * Production (public deployment):
  *   Set PROXY_TOKEN so only your clients can use the proxy; set
@@ -104,6 +108,12 @@ const CONFIG = {
   concurrencyLimit: envInt('CONCURRENCY_LIMIT', 0), // 0 = no gate; global max in-flight provider requests
   gateWindowMs: envInt('GATE_WINDOW_MS', 60_000), // slot lifetime (default 60s = the spec's 1 minute)
   trustProxy: !/^(0|false|no|off)$/i.test(process.env.TRUST_PROXY || '1'),
+  // Image generation lives on a different NVIDIA host than chat.
+  imageBaseUrl: (process.env.NIM_IMAGE_BASE_URL || 'https://ai.api.nvidia.com')
+    .trim().replace(/\/+$/, '').replace(/\/v1$/, ''),
+  imageModels: (process.env.NIM_IMAGE_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
+  imageDefaultModel: (process.env.NIM_IMAGE_MODEL || '').trim(),
+  imageTimeoutMs: envInt('IMAGE_TIMEOUT_MS', 300_000), // image models are slow (30-120s+)
   envApiKey: [process.env.NVIDIA_API_KEY, process.env.NIM_API_KEY,
     process.env.NVIDIA_NIM_API_KEY, process.env.NIM_TOKEN].find(Boolean) || '',
 };
@@ -1786,6 +1796,297 @@ async function handlePassthrough(req, res, url, path, ctx, bodyText) {
 
 
 /* ------------------------------------------------------------------ */
+/* Image generation — NVIDIA NIM genai image API                       */
+/* ------------------------------------------------------------------ */
+/*
+ * Route A (raw passthrough):
+ *   POST /v1/genai/{publisher}/{model}
+ *     -> NIM_IMAGE_BASE_URL/v1/genai/{publisher}/{model}, byte-for-byte.
+ *        Needed for the `image` param (reference-image enum ids), which the
+ *        OpenAI shape has no equivalent for.
+ *
+ * Route B (OpenAI-compatible):
+ *   POST /v1/images/generations
+ *     {model, prompt, size?, n?, response_format?, steps?, cfg_scale?}
+ *     -> translated into NVIDIA's ImageRequest schema, response converted
+ *        back to {created, data:[{b64_json}]} (or [{url}] with
+ *        response_format:"url", served from a short-lived in-memory store).
+ *
+ * NVIDIA's ImageRequest sets additionalProperties:false, so Route B
+ * forwards ONLY fields NVIDIA knows — any extra key is a 422 upstream.
+ * Prompts and image payloads are never logged (only metadata).
+ */
+
+const IMAGE_GENAI_PREFIX = '/v1/genai/';
+const IMAGE_FILE_RE = /^\/v1\/images\/([A-Za-z0-9_-]+)(\.png|\.jpg)?$/;
+const IMAGE_MIN_SIDE = 512;
+const IMAGE_MAX_SIDE = 1568;
+const IMAGE_MAX_AREA = 1062400;
+const IMAGE_SIDE_STEP = 16;
+const IMAGE_STORE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const imageStore = new Map(); // id -> {buffer, mime, expires}
+
+/** "publisher/model" -> "/v1/genai/publisher/model" (null when unusable). */
+function imageGenaiPath(model) {
+  const parts = String(model || '').trim().replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts.length < 2) return null;
+  return IMAGE_GENAI_PREFIX + parts.join('/');
+}
+
+/** "1024x1024" -> {width,height}; validates NVIDIA's side/area/step limits. */
+function parseImageSize(size) {
+  if (size == null) return null;
+  const m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(String(size).trim());
+  if (!m) return { error: `invalid size "${size}" (expected WIDTHxHEIGHT, e.g. "1024x1024")` };
+  const width = parseInt(m[1], 10);
+  const height = parseInt(m[2], 10);
+  if (width < IMAGE_MIN_SIDE || width > IMAGE_MAX_SIDE ||
+      height < IMAGE_MIN_SIDE || height > IMAGE_MAX_SIDE) {
+    return { error: `size ${width}x${height} out of range (each side ${IMAGE_MIN_SIDE}-${IMAGE_MAX_SIDE})` };
+  }
+  if (width % IMAGE_SIDE_STEP || height % IMAGE_SIDE_STEP) {
+    return { error: `size ${width}x${height} must be a multiple of ${IMAGE_SIDE_STEP}` };
+  }
+  if (width * height > IMAGE_MAX_AREA) {
+    return { error: `size ${width}x${height} exceeds the max area of ${IMAGE_MAX_AREA}` };
+  }
+  return { width, height };
+}
+
+/** OpenAI-shaped body -> NVIDIA ImageRequest (whitelist only). */
+function buildGenaiImageBody(src) {
+  const s = src || {};
+  const prompt = typeof s.prompt === 'string' ? s.prompt.trim() : '';
+  if (!prompt) return { error: 'prompt is required' };
+  if (prompt.length > 2000) return { error: 'prompt exceeds 2000 characters' };
+  const out = { prompt };
+
+  const size = parseImageSize(s.size);
+  if (size && size.error) return { error: size.error };
+  if (size) { out.width = size.width; out.height = size.height; }
+
+  if (s.steps != null) {
+    const steps = parseInt(s.steps, 10);
+    if (!Number.isFinite(steps) || steps < 1 || steps > 50) return { error: 'steps must be between 1 and 50' };
+    out.steps = steps;
+  }
+  if (s.cfg_scale != null) {
+    const cfg = Number(s.cfg_scale);
+    if (!Number.isFinite(cfg) || cfg <= 1 || cfg > 20) return { error: 'cfg_scale must be > 1 and <= 20' };
+    out.cfg_scale = cfg;
+  }
+  if (Array.isArray(s.image) && s.image.length) out.image = s.image;
+  if (s.samples != null) {
+    const samples = parseInt(s.samples, 10);
+    if (!Number.isFinite(samples) || samples < 1 || samples > 1) return { error: 'samples supports only 1' };
+    out.samples = samples;
+  }
+  return { body: out };
+}
+
+/** Keep the query string minus secrets; the path already carries the model. */
+function buildImageUpstreamPath(path, url) {
+  const params = new URLSearchParams(url.searchParams);
+  for (const k of ['api_key', 'apiKey', 'nim_api_key', 'model']) params.delete(k);
+  const qs = params.toString();
+  return qs ? path + '?' + qs : path;
+}
+
+function absoluteUrl(req, p) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() ||
+    (req.socket && req.socket.encrypted ? 'https' : 'http');
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost')
+    .split(',')[0].trim();
+  return `${proto}://${host}${p}`;
+}
+
+function storeImage(buffer, mime) {
+  const id = crypto.randomBytes(12).toString('hex');
+  imageStore.set(id, { buffer, mime, expires: Date.now() + IMAGE_STORE_TTL_MS });
+  return id;
+}
+
+/** Serve a stored image (response_format=url). No API key needed. */
+function serveStoredImage(res, path) {
+  const m = IMAGE_FILE_RE.exec(path);
+  const rec = m && m[1] !== 'generations' ? imageStore.get(m[1]) : null;
+  if (!rec || rec.expires < Date.now()) {
+    if (m) imageStore.delete(m[1]);
+    return sendError(res, 404, 'image not found or expired', 'invalid_request_error', 'image_not_found', null);
+  }
+  res.writeHead(200, {
+    'content-type': rec.mime,
+    'content-length': rec.buffer.length,
+    'cache-control': 'public, max-age=3600',
+    'access-control-allow-origin': CONFIG.corsOrigin,
+  });
+  res.end(rec.buffer);
+}
+
+function startImageStoreSweeper() {
+  const t = setInterval(() => {
+    const now = Date.now();
+    for (const [id, rec] of imageStore) if (rec.expires < now) imageStore.delete(id);
+  }, 5 * 60 * 1000);
+  if (t.unref) t.unref();
+}
+
+/** Route B: OpenAI-compatible image generation. */
+async function handleImageGenerations(req, res, url, body, ctx) {
+  const src = body || {};
+  const model = firstString(
+    typeof src.model === 'string' ? src.model.trim() : '',
+    (url.searchParams.get('model') || '').trim(),
+    CONFIG.imageDefaultModel,
+  );
+  if (!model) {
+    throw new HttpError(400,
+      'No model specified. Pass "model" (e.g. "black-forest-labs/flux-3-image-klein").',
+      'invalid_request_error', 'missing_model');
+  }
+  if (CONFIG.imageModels.length && !CONFIG.imageModels.includes(model)) {
+    throw new HttpError(400,
+      `Unknown image model "${model}". Allowed: ${CONFIG.imageModels.join(', ')}`,
+      'invalid_request_error', 'unknown_model');
+  }
+  const n = src.n != null ? parseInt(src.n, 10) : 1;
+  if (!Number.isFinite(n) || n < 1) {
+    throw new HttpError(400, 'n must be a positive integer', 'invalid_request_error', 'invalid_n');
+  }
+  if (n > 1) {
+    throw new HttpError(400,
+      'n>1 is not supported: the NVIDIA image API generates one sample per request',
+      'invalid_request_error', 'unsupported_n');
+  }
+
+  const built = buildGenaiImageBody(src);
+  if (built.error) throw new HttpError(400, built.error, 'invalid_request_error', 'invalid_image_params');
+
+  const genaiPath = imageGenaiPath(model);
+  if (!genaiPath) {
+    throw new HttpError(400, `Invalid image model id "${model}" (expected publisher/model)`,
+      'invalid_request_error', 'invalid_model');
+  }
+
+  const upstreamUrl = CONFIG.imageBaseUrl + genaiPath;
+  const payload = JSON.stringify(built.body);
+  const headers = upstreamHeaders(ctx.apiKey, ctx.rid, req.headers, false);
+  headers['content-length'] = Buffer.byteLength(payload);
+
+  let releaseGate = () => {};
+  try {
+    await gateAdmit(model, () => req.__abortSignal.aborted);
+    releaseGate = gateReleaseHandle(res);
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error('image timeout')), CONFIG.imageTimeoutMs);
+    if (timer.unref) timer.unref();
+    let up;
+    try {
+      up = await fetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: anySignal([req.__abortSignal, ctrl.signal]).signal,
+      });
+    } catch (err) {
+      if (req.__abortSignal.aborted) return; // client left
+      if (ctrl.signal.aborted) {
+        throw new HttpError(504, `upstream image request timed out after ${CONFIG.imageTimeoutMs}ms`,
+          'upstream_error', 'image_timeout');
+      }
+      throw new HttpError(502, 'upstream unreachable: ' + msg2(err), 'upstream_error');
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const text = await readAll(up.body, CONFIG.maxUpstreamBodyBytes);
+    if (!up.ok) {
+      log('warn', 'image upstream error', { rid: ctx.rid, model, status: up.status });
+      relayUpstreamError(res, up.status, text, ctx.rid, up);
+      return;
+    }
+    let parsed;
+    try { parsed = JSON.parse(text); }
+    catch { throw new HttpError(502, 'upstream returned invalid JSON', 'upstream_error'); }
+
+    const artifacts = Array.isArray(parsed.artifacts) ? parsed.artifacts : [];
+    if (!artifacts.length) throw new HttpError(502, 'upstream returned no image artifacts', 'upstream_error');
+    const art = artifacts[0] || {};
+    if (art.finishReason && art.finishReason !== 'SUCCESS') {
+      throw new HttpError(502, `image generation finished with status ${art.finishReason}`,
+        'upstream_error', 'image_' + String(art.finishReason).toLowerCase());
+    }
+    if (!art.base64) throw new HttpError(502, 'upstream artifact contained no image data', 'upstream_error');
+
+    const format = String(src.response_format || 'b64_json').toLowerCase();
+    const data = {};
+    if (format === 'url') {
+      const id = storeImage(Buffer.from(art.base64, 'base64'), 'image/jpeg');
+      data.url = absoluteUrl(req, `/v1/images/${id}.jpg`);
+    } else {
+      data.b64_json = art.base64;
+    }
+    log('info', 'image generation', {
+      rid: ctx.rid, model, width: built.body.width, height: built.body.height,
+      steps: built.body.steps, format, ms: Date.now() - ctx.started,
+    });
+    sendJSON(res, 200, { created: Math.floor(Date.now() / 1000), data: [data] }, { 'x-request-id': ctx.rid });
+  } catch (err) {
+    if (err instanceof GateClosed) return; // client left while queued
+    throw err;
+  } finally {
+    releaseGate();
+  }
+}
+
+/** Route A: raw passthrough to the NVIDIA genai image API. */
+async function handleImageGenaiPassthrough(req, res, url, path, ctx, bodyText) {
+  const upstreamUrl = CONFIG.imageBaseUrl + buildImageUpstreamPath(path, url);
+  const headers = upstreamHeaders(ctx.apiKey, ctx.rid, req.headers, false);
+  if (bodyText) headers['content-length'] = Buffer.byteLength(bodyText);
+  const model = path.slice(IMAGE_GENAI_PREFIX.length);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('image timeout')), CONFIG.imageTimeoutMs);
+  if (timer.unref) timer.unref();
+  try {
+    let up;
+    try {
+      up = await fetch(upstreamUrl, {
+        method: req.method,
+        headers,
+        body: bodyText || undefined,
+        signal: anySignal([req.__abortSignal, ctrl.signal]).signal,
+      });
+    } catch (err) {
+      if (req.__abortSignal.aborted) return; // client left
+      if (ctrl.signal.aborted) {
+        throw new HttpError(504, `upstream image request timed out after ${CONFIG.imageTimeoutMs}ms`,
+          'upstream_error', 'image_timeout');
+      }
+      throw new HttpError(502, 'upstream unreachable: ' + msg2(err), 'upstream_error');
+    }
+    const text = await readAll(up.body, CONFIG.maxUpstreamBodyBytes);
+    if (!up.ok) {
+      log('warn', 'image upstream error', { rid: ctx.rid, model, status: up.status });
+      relayUpstreamError(res, up.status, text, ctx.rid, up);
+      return;
+    }
+    log('info', 'image genai passthrough', { rid: ctx.rid, model, bytes: text.length, ms: Date.now() - ctx.started });
+    res.writeHead(up.status, {
+      'content-type': up.headers.get('content-type') || 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(text),
+      'access-control-allow-origin': CONFIG.corsOrigin,
+      'x-request-id': ctx.rid,
+    });
+    res.end(text);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Request routing                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -1881,7 +2182,8 @@ async function handler(req, res) {
     if (req.method === 'GET' && path === '/') {
       return sendJSON(res, 200, {
         name: 'nim-proxy',
-        endpoints: ['/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank', '/v1/models', '/health'],
+        endpoints: ['/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank',
+          '/v1/models', '/v1/images/generations', '/v1/genai/{publisher}/{model}', '/health'],
         upstream: CONFIG.baseUrl,
         defaultModel: CONFIG.defaultModel || null,
         keySource: CONFIG.envApiKey ? 'env-or-request' : 'request-only',
@@ -1890,11 +2192,19 @@ async function handler(req, res) {
 
     const isPost = req.method === 'POST';
     const isGet = req.method === 'GET';
+
+    // images stored locally (response_format=url) — served without an API key
+    if (isGet && IMAGE_FILE_RE.test(path)) {
+      return serveStoredImage(res, path);
+    }
+
     const wantsChat = isPost && path === '/v1/chat/completions';
+    const wantsImageGen = isPost && path === '/v1/images/generations';
+    const wantsGenai = isPost && path.startsWith(IMAGE_GENAI_PREFIX);
     const wantsPassthrough = (isPost && KNOWN_POST_PATHS.has(path)) ||
       (isGet && (path === '/v1/models' || path === '/v1/models/'));
 
-    if (!wantsChat && !wantsPassthrough) {
+    if (!wantsChat && !wantsPassthrough && !wantsImageGen && !wantsGenai) {
       return sendError(res, 404, `unknown endpoint: ${req.method} ${path}`, 'invalid_request_error', null, rid);
     }
 
@@ -1941,6 +2251,20 @@ async function handler(req, res) {
       return;
     }
 
+    if (wantsImageGen) {
+      const ctx = { rid, apiKey, started };
+      await handleImageGenerations(req, res, url, body, ctx);
+      return;
+    }
+
+    if (wantsGenai) {
+      if (body) body = sanitizeBody(body);
+      const ctx = { rid, apiKey, started };
+      await handleImageGenaiPassthrough(req, res, url, path, ctx,
+        body ? JSON.stringify(body) : (raw || undefined));
+      return;
+    }
+
     // passthrough: strip proxy-only fields from body, forward query minus secrets
     if (body) body = sanitizeBody(body);
     const ctx = { rid, apiKey, started };
@@ -1951,7 +2275,8 @@ async function handler(req, res) {
     log(status >= 500 ? 'error' : 'warn', 'request failed', {
       rid, path, status, err: msg2(err),
     });
-    if (!res.headersSent) sendError(res, status, msg2(err) || 'internal error', type, null, rid);
+    if (!res.headersSent) sendError(res, status, msg2(err) || 'internal error', type,
+      err instanceof HttpError ? err.code : null, rid);
     else if (!res.writableEnded) res.end();
   } finally {
     log('debug', 'request done', { rid, ms: Date.now() - started });
@@ -1978,6 +2303,7 @@ function startServer() {
   server.requestTimeout = 0; // we manage timeouts ourselves
   startRateLimitSweeper();
   startGateSweeper();
+  startImageStoreSweeper();
 
   // a crash in one request must not take the whole proxy down
   process.on('uncaughtException', (err) => {
@@ -1999,6 +2325,7 @@ function startServer() {
     log('info', 'nim-proxy listening', {
       url: `http://${CONFIG.host === '0.0.0.0' ? 'localhost' : CONFIG.host}:${CONFIG.port}`,
       upstream: CONFIG.baseUrl,
+      imageUpstream: CONFIG.imageBaseUrl,
       key: maskKey(CONFIG.envApiKey),
       model: CONFIG.defaultModel || '(per-request)',
       doorAuth: CONFIG.proxyToken ? 'PROXY_TOKEN' : 'open',
@@ -2037,5 +2364,9 @@ module.exports = {
   stripUnsupportedReasoningParams,
   redactBodyForLog,
   logRequestBody,
+  imageGenaiPath,
+  parseImageSize,
+  buildGenaiImageBody,
+  buildImageUpstreamPath,
 };
 
